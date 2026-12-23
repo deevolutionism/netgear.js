@@ -48,8 +48,8 @@
   "homepage": "https://github.com/gruijter/netgear.js#readme",
   "runkitExampleFilename": "test/runkitTest.js",
   "dependencies": {
-    "fast-xml-parser": "^5.10.1",
-    "undici": "^8.10.0"
+    "fast-xml-parser": "^5.12.1",
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "docdash": "^2.0.2",
