@@ -107,6 +107,19 @@ test('pinned discovery checks only the configured HTTPS endpoint and ignores adv
 	assert.deepEqual(requests.map((req) => req.path), ['/currentsetting.htm']);
 });
 
+test('both login methods encode XML characters and keep password text out of debug logs', async (t) => {
+	const { endpoint, requests } = await startRouter(t);
+	const router = new NetgearRouter({ ...endpoint, certificatePin, logLevel: 'debug' });
+	const events = [];
+	router.on('log', (entry) => events.push(entry));
+	const password = 'a&b</Password></NewPassword>hidden-tail';
+	await router.login({ method: 1, password });
+	await router.login({ method: 2, password });
+	assert.equal(requests.length, 2);
+	requests.forEach(({ body }) => assert.ok(body.includes('a&amp;b&lt;/Password&gt;&lt;/NewPassword&gt;hidden-tail')));
+	assert.doesNotMatch(JSON.stringify(events), /hidden-tail/);
+});
+
 test('a different certificate blocks discovery and login before sending any HTTP data', async (t) => {
 	const { endpoint, requests, server } = await startRouter(t);
 	const router = new NetgearRouter({ ...endpoint, certificatePin: wrongPin });
