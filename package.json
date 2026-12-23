@@ -3,11 +3,15 @@
   "version": "5.2.0",
   "description": "Node module to interact with Netgear routers via SOAP",
   "main": "netgear.js",
+  "bin": {
+    "netgear-logs": "bin/netgear-logs.js"
+  },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.19.0"
   },
   "files": [
     "netgear.js",
+    "bin",
     "lib",
     "test/test.js",
     "test/_test.js",
@@ -22,7 +26,7 @@
   "scripts": {
     "test": "node test/test.js",
     "test:unit": "node --test test/unit/*.test.js",
-    "lint": "eslint netgear.js lib test/unit",
+    "lint": "eslint netgear.js bin lib test/unit",
     "generate-docs": "jsdoc --configure .jsdoc.json --verbose"
   },
   "repository": {

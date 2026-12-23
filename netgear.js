@@ -20,6 +20,7 @@ const soap = require('./lib/soapcalls');
 const xml = require('./lib/xml');
 const errors = require('./lib/errors');
 const http = require('./lib/http');
+const { normalizePin, createPinnedAgent, requireHttps } = require('./lib/certificatePin');
 const RequestQueue = require('./lib/requestQueue');
 const { tryInOrder } = require('./lib/fallback');
 const { mapWithConcurrency } = require('./lib/concurrency');
@@ -34,6 +35,7 @@ const defaultSessionId = 'A7D88AE69687E58D9A00';	// '10588AE69687E58D9A00'
 // Shared by getCurrentSetting()'s HTTPS fallback and _getSoapPort()'s scan so the two
 // lists cannot drift apart - port 5043 was once missing from one of them.
 const tlsSoapPorts = [443, 5043, 5555];
+const isPinError = (error) => error?.code === 'CERTIFICATE_PIN_MISMATCH' || error?.code === 'PIN_REQUIRES_HTTPS';
 
 // Increasing verbosity; a message is only emitted when its rank is <= the configured
 // logLevel's rank. 'silent' (-1) emits nothing at all.
@@ -90,6 +92,8 @@ class AttachedDevice {
 }
 
 class NetgearRouter extends EventEmitter {
+	#pin;
+
 	// password, username, host and port are deprecated. Now use { password: '', username: '', host:'routerlogin.net', port: 80, timeout: 19000, tls: false}
 	constructor(opts, username, host, port) {
 		super();
@@ -126,6 +130,28 @@ class NetgearRouter extends EventEmitter {
 		// controls which _log() calls actually emit a 'log' event - see _log() below.
 		// Mutable at any time (e.g. `router.logLevel = 'debug'` while troubleshooting).
 		this.logLevel = options.logLevel || 'warn';
+		this._configurePin(options);
+	}
+
+	// Once opted in, this session cannot silently switch identity or fall back
+	// to the legacy pool. Use a new instance after verifying a replacement.
+	_configurePin(options) {
+		const supplied = Object.hasOwn(options, 'certificatePin');
+		if (!supplied && !this.#pin) return;
+		const fingerprint = supplied ? normalizePin(options.certificatePin) : this.#pin.fingerprint;
+		const tls = options.tls === undefined ? this.tls : options.tls;
+		if (tls !== true) throw requireHttps();
+		if (this.#pin && this.#pin.fingerprint !== fingerprint) {
+			throw errors.withCode('Use a new session to change the trusted certificate', 'CERTIFICATE_PIN_CHANGED');
+		}
+		if (!this.#pin) {
+			this.#pin = { fingerprint, agent: createPinnedAgent(fingerprint) };
+			// Never forward a previously unverified session's cookies.
+			this.cookie = undefined;
+			this.loggedIn = false;
+		}
+		this.tlsAuto = undefined;
+		this.port ??= 443;
 	}
 
 	// Whether the caller pinned tls, so autodiscovery must leave it alone - see tlsAuto.
@@ -156,12 +182,14 @@ class NetgearRouter extends EventEmitter {
 
 	/**
 	* Discovers a netgear router in the network. Also sets the discovered ip address and soap port for this session.
+	* With a certificate pin, queries only the configured HTTPS endpoint.
 	* @param {dnsLookupOptions} [options] - dnsLookup options, e.g. { family: 4 }
 	* @returns {Promise.<currentSetting>} The discovered router info, including host ip address and soap port.
 	* A router that serves no reachable currentsetting.htm can still be found by probing its SOAP
 	* endpoints directly, in which case only host, port and tls are known and the rest is absent.
 	*/
 	async discover(dnsLookupOptions) {
+		if (this.#pin) return this.getCurrentSetting();
 		const discoveredInfo = await this._discoverHostInfo(dnsLookupOptions);
 		this.host = discoveredInfo.host;
 		this.port = discoveredInfo.port;
@@ -171,12 +199,13 @@ class NetgearRouter extends EventEmitter {
 
 	/**
 	* Login to the router. Passing options will override any existing session settings.
-	* If host or port are not set, login will try to auto discover these.
+	* Unpinned sessions can automatically discover the host and port. Pinned sessions use the configured endpoint.
 	* @param {sessionOptions} [options] - configurable session options
 	* @returns {Promise.<loggedIn>} The loggedIn state.
 	*/
 	async login(opts, username, host, port) {
 		const options = opts || {};
+		this._configurePin(options);
 		if (typeof opts === 'string') {
 			this.password = opts;
 		} else {
@@ -196,8 +225,8 @@ class NetgearRouter extends EventEmitter {
 					throw new Error('Cannot login: host IP and/or SOAP port not set');
 				});
 		}
-		// discover soap port, tls and login method supported by router
-		if (!this.loginMethod || !this.port) {
+		// A pinned router has a known HTTPS endpoint. Skip unauthenticated discovery.
+		if (!this.#pin && (!this.loginMethod || !this.port)) {
 			// With a port already set this probe merely optimizes the order the two login methods
 			// are tried in (both are tried either way), so an unreachable currentsetting.htm -
 			// HTTPS-only firmware serving it on a port we don't probe, or behind auth - must
@@ -229,27 +258,33 @@ class NetgearRouter extends EventEmitter {
 		let methodUsed;	// the method that actually worked, see below
 		const messageNew = soap.login(this.sessionId, this.username, this.password);
 		const messageOld = soap.loginOld(this.sessionId, this.username, this.password);
+		const loginFailed = (error) => {
+			// Retrying another password format cannot resolve a trust failure.
+			if (isPinError(error)) throw error;
+			return false;
+		};
 		// The 4 branches below are deliberately left explicit rather than routed through the
 		// shared tryInOrder fallback helper used elsewhere: they have asymmetric cookie-reset
 		// side effects (old-method branch resets the cookie before attempting; new-method branch
 		// resets it only on failure) that don't map cleanly onto a generic ordered-strategy shape
 		// without risking a silent reordering bug.
-		const triedOldAsPrimary = options.method === 1 || (!options.method && this.loginMethod < 2);
-		const triedNewAsPrimary = options.method === 2 || (!options.method && this.loginMethod >= 2);
+		const preferredMethod = this.loginMethod ?? (this.#pin ? 2 : undefined);
+		const triedOldAsPrimary = options.method === 1 || (!options.method && preferredMethod < 2);
+		const triedNewAsPrimary = options.method === 2 || (!options.method && preferredMethod >= 2);
 		// use old method if opts method 1 selected, or auto method selected and loginMethod < 2
 		if (triedOldAsPrimary) {
 			this.cookie = undefined; // reset the cookie
 			loggedIn = await this._queueMessage(soap.action.loginOld, messageOld)
 				.then(() => { methodUsed = 1; return true; })
-				.catch(() => false);
+				.catch(loginFailed);
 		}
 		// use new method if opts method 2 selected, or auto method selected and loginMethod = 2
 		if (triedNewAsPrimary) {
 			loggedIn = await this._queueMessage(soap.action.login, messageNew)
 				.then(() => { methodUsed = 2; return true; })
-				.catch(() => {
+				.catch((error) => {
 					this.cookie = undefined; // reset the cookie
-					return false;
+					return loginFailed(error);
 				});
 		}
 		// use old login method as fallback, only if auto method selected and old wasn't already
@@ -258,15 +293,15 @@ class NetgearRouter extends EventEmitter {
 		if (!options.method && !loggedIn && !triedOldAsPrimary) {
 			loggedIn = await this._queueMessage(soap.action.loginOld, messageOld)
 				.then(() => { methodUsed = 1; return true; })
-				.catch(() => false);
+				.catch(loginFailed);
 		}
 		// use new login method as fallback, same reasoning
 		if (!options.method && !loggedIn && !triedNewAsPrimary) {
 			loggedIn = await this._queueMessage(soap.action.login, messageNew)
 				.then(() => { methodUsed = 2; return true; })
-				.catch(() => {
+				.catch((error) => {
 					this.cookie = undefined; // reset the cookie
-					return false;
+					return loginFailed(error);
 				});
 		}
 		if (!loggedIn) {
@@ -318,11 +353,14 @@ class NetgearRouter extends EventEmitter {
 		// Note that a 3xx counts as "could not be reached" rather than as a response: lib/http.js
 		// uses redirect:'error', so the redirect that HTTPS-only firmware serves on :80 is raised
 		// as a fetch error and does fall through to the HTTPS probes below.
-		const httpProbe = await http.request(`http://${host1}:80/currentsetting.htm`, { method: 'GET', timeout: t })
-			.catch((error) => {
-				connectionError = error;
-				return undefined;
-			});
+		const endpoint = this.#pin ? `https://${host1}:${this.port}` : `http://${host1}:80`;
+		const httpProbe = await http.request(`${endpoint}/currentsetting.htm`, {
+			method: 'GET', timeout: t, pinnedAgent: this.#pin?.agent,
+		}).catch((error) => {
+			if (this.#pin) throw error;
+			connectionError = error;
+			return undefined;
+		});
 		if (httpProbe) {
 			this.lastResponse = httpProbe.body;
 			// Logged at 'debug', not 'warn': this method is also used to probe up to 254 hosts
@@ -344,7 +382,7 @@ class NetgearRouter extends EventEmitter {
 		// currentsetting.htm lives on :5555 - so anything that isn't a router body just means
 		// "look at the next port". Probed concurrently and resolved by priority order, the same
 		// way _getSoapPort scans, so the fallback costs one timeout instead of three.
-		if (!answered && httpsFallback) {
+		if (!this.#pin && !answered && httpsFallback) {
 			const probes = await Promise.all(tlsSoapPorts.map((port) => http
 				.request(`https://${host1}:${port}/currentsetting.htm`, { method: 'GET', timeout: t, insecure: true })
 				.then((response) => (response.statusCode === 200 && response.body.includes('Model=') ? response : undefined))
@@ -371,14 +409,16 @@ class NetgearRouter extends EventEmitter {
 		// The port the router advertises wins. Otherwise, a TLS probe that answered has just
 		// proven that port and scheme work, so trust it over a fresh SOAP scan - which can
 		// otherwise report a plain-http port for a router that refused plain http a moment ago.
-		if (currentSetting.SOAP_HTTPs_Port) {
+		if (this.#pin) {
+			currentSetting.port = this.port;
+		} else if (currentSetting.SOAP_HTTPs_Port) {
 			currentSetting.port = currentSetting.SOAP_HTTPs_Port;
 		} else if (answered.tls) {
 			currentSetting.port = answered.port;
 		} else {
 			currentSetting.port = await this._getSoapPort(host1); // add port address to the information
 		}
-		currentSetting.tls = !!currentSetting.SOAP_HTTPs_Port
+		currentSetting.tls = !!this.#pin || !!currentSetting.SOAP_HTTPs_Port
 			|| tlsSoapPorts.includes(Number(currentSetting.port)); // add tls to the information
 		this.loginMethod = Number(currentSetting.LoginMethod) || 1;
 		this.soapVersion = parseInt(currentSetting.SOAPVersion, 10) || 2;
@@ -1452,7 +1492,7 @@ class NetgearRouter extends EventEmitter {
 		});
 		const startedAt = Date.now();
 		const result = await http.request(url, {
-			method: 'POST', headers, body: message, timeout, insecure: tls,
+			method: 'POST', headers, body: message, timeout, insecure: tls && !this.#pin, pinnedAgent: this.#pin?.agent,
 		});
 		this._log('debug', 'SOAP response', {
 			action, host, port, statusCode: result.statusCode, durationMs: Date.now() - startedAt, body: redactBody(result.body),
@@ -1553,6 +1593,10 @@ class NetgearRouter extends EventEmitter {
 			if (code === 401) this.loggedIn = false;
 			throw errors.soapResponseCode(code);
 		} catch (error) {
+			if (isPinError(error)) {
+				this.loggedIn = false;
+				this.cookie = undefined;
+			}
 			// logged at 'debug', not 'warn': many call sites (login()'s fallback ladder,
 			// checkNewFirmware, guest-wifi tryInOrder, getAttachedDevices auto mode) intentionally
 			// try a method that's expected to sometimes fail before falling back to another one -
@@ -1642,7 +1686,9 @@ module.exports = NetgearRouter;
 * @property {number} [port = 80] - The SOAP port of the router. Leave undefined to try autodiscovery.
 * @property {number} [method = 0] - 0: auto, 1: v1 (old), 2: v2 (new)
 * @property {number} [timeout = 18000] - http(s) timeout in milliseconds. Defaults to 18000ms.
-* @property {boolean} [tls = false] - Use TLS/SSL (HTTPS) for SOAP calls. Defaults to false.
+* @property {boolean} [tls] - Use HTTPS for SOAP calls. Required when a certificate pin is set.
+* @property {string} [certificatePin] - Trusted SHA-256 leaf certificate fingerprint (hex, optional colons).
+* Requires HTTPS. Skips discovery and uses the specified port or 443. Fixed for the session.
 * @property {string} [logLevel = 'warn'] - One of 'silent', 'error', 'warn', 'info', 'debug'.
 	Controls which 'log' events (see NetgearRouter's class description) get emitted. Also settable
 	at any time via `router.logLevel = 'debug'`.
